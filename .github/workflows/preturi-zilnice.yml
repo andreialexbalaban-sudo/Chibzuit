@@ -1,0 +1,48 @@
+name: Preturi zilnice
+
+# Ia prețurile din Monitorul Prețurilor, le scrie în preturi-zilnice.json și republică site-ul.
+# Pornește singur o dată pe zi. De mână: Actions → Preturi zilnice → Run workflow.
+# Oprire: Actions → Preturi zilnice → butonul „...” → Disable workflow.
+
+on:
+  schedule:
+    - cron: "17 11 * * *"   # 13:17 iarna, 14:17 vara, ora României
+  push:
+    paths:
+      - ".github/workflows/preturi-zilnice.yml"
+      - "harta-monitor.json"
+      - "robot-preturi.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # ca să salveze preturi-zilnice.json
+  pages: write      # ca să ceară republicarea site-ului
+
+concurrency:
+  group: preturi-zilnice
+  cancel-in-progress: false
+
+jobs:
+  preturi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ia prețurile din Monitor
+        run: python3 robot-preturi.py
+      - name: Salvează și republică site-ul
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "robot-preturi"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add preturi-zilnice.json
+          if git diff --cached --quiet; then
+            echo "Nimic de salvat."
+            exit 0
+          fi
+          git commit -m "Preturi din Monitor $(TZ=Europe/Bucharest date +%F)"
+          git pull --rebase
+          git push
+          # un push făcut de robot nu republică singur site-ul: cerem noi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
