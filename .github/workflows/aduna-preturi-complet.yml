@@ -1,0 +1,627 @@
+name: Aduna preturi complet
+
+# Cautare mai larga pentru preturile care lipsesc (si, de proba, pentru Profi):
+# pe categorii, pe lista de alimente de baza (OUG) si in 5 zone din Bucuresti.
+# Doar citeste. Nu schimba nimic in aplicatie si nu are nevoie de parole sau chei.
+on:
+  push:
+    paths:
+      - ".github/workflows/aduna-preturi-complet.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  aduna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - name: Aduna preturile
+        run: |
+          python3 - <<'PY'
+          import json, os, re, socket, ssl, subprocess, sys, tempfile, textwrap, threading, time, unicodedata
+          import urllib.error, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+
+          BASE = os.environ.get("MONITOR_URL", "https://monitorulpreturilor.info/pmonsvc/Retail")
+          PAUSE = float(os.environ.get("PAUZA", "0.5"))       # secunde inaintea fiecarei cereri
+          RETRY = float(os.environ.get("RELUARE", "1"))       # inmulteste asteptarile de reluare (3, 15, 45 s)
+          CHUNK = int(os.environ.get("BUCATA", "150"))        # produse pe o cerere de preturi
+          LIMIT = float(os.environ.get("MINUTE", "55")) * 60  # dupa atat se opreste si scrie ce are
+          TIMEOUT = float(os.environ.get("ASTEPTARE", "90"))  # cat asteapta un raspuns
+          AGENT = "Chibzuit/1.0 (+https://github.com/%s)" % os.environ.get("GITHUB_REPOSITORY", "local")
+          OUT = "preturi-complet.json"
+          START = time.monotonic()
+          CHAINS = [("lidl", "Lidl", "4055329000008"), ("penny", "Penny", "PENNY"), ("kaufland", "Kaufland", "KAUFLAND"),
+                    ("mega", "Mega Image", "5940475870003"), ("carrefour", "Carrefour", "5940475006709"),
+                    ("profi", "Profi", "PROFI")]
+          # cercuri de 5 km in Bucuresti; "centru" este cel pe care il citeste robotul zilnic
+          ZONES = [("centru", "44.4355", "26.1025"), ("nord", "44.4900", "26.0800"), ("est", "44.4350", "26.1700"),
+                   ("sud", "44.3850", "26.1100"), ("vest", "44.4350", "26.0300")]
+          # categorii de produse proaspete: se iau toate produsele, oricum s-ar numi
+          FRESH = {"cartofi", "oua", "oua de gaina", "legume", "vegetale", "proaspete", "fructe", "citrice",
+                   "banane", "mere", "pere", "rosii"}
+          # pe ingredient: variante de cuvinte (toate cuvintele unei variante sunt in nume; "=" inseamna cuvant intreg)
+          # Se aduna larg intentionat; potrivirea buna se face dupa, pe fisier.
+          WORDS = """
+          piept_pui: piept pui|file pui|piept dezos
+          pulpe_pui: pulpe pui|pulpa pui|pulpe=|copane
+          muschi_porc: muschi porc|muschiulet
+          carne_vita: tocat vit|tocata vit|carne tocat
+          file_peste_alb: file cod|cod= file|file merluciu|file hake|file pangasius|file alb
+          somon: somon
+          ton_conserva: ton=
+          oua: oua|ou=
+          iaurt_grecesc: iaurt grec|iaurt 10|grecesc
+          telemea: telemea
+          mozzarella: mozzarel
+          parmezan: parmez|parmig|grana
+          smantana_gatit: smantan gatit|smantan pentru|smantan lichid|smantan 15|crema gatit
+          tofu: tofu
+          orez: orez basmati|basmati
+          orez_risotto: orez rotund|orez bob|orez risotto|arborio|carnaroli
+          ovaz: ovaz
+          paste: paste integral|spaghet integral|penne integral|fusilli integral|macaroan integral
+          lipie: lipie|lipii|tortil|wrap
+          malai: malai
+          paine: paine|franzel
+          naut: naut
+          linte: linte
+          fasole_rosie: fasole rosi|kidney
+          porumb: porumb dulce|porumb boabe|porumb conserv|porumb=
+          mazare: mazare
+          cartofi: cartof
+          ciuperci: ciuperc|champignon
+          morcov: morcov
+          ardei: ardei
+          ceapa: ceapa
+          rosii: rosii|tomate
+          castravete: castravet
+          varza: varza
+          broccoli: brocco|brocol
+          dovlecel: dovlecel|zucchini
+          salata_verde: salata verde|salata=|iceberg|eisberg
+          avocado: avocado
+          lamaie: lamai|lemon
+          masline: maslin
+          fructe_padure: fructe padure|amestec fructe|fructe congelate
+          mere: mere=
+          chia: chia
+          tahini: tahin|pasta susan
+          ulei_masline: ulei maslin
+          ulei_fs: ulei soare|ulei floare
+          sos_soia: sos soia
+          bulion: rosii cub|rosii tocat|rosii decojit|tomate cub|cuburi rosii|pulpa rosii
+          lapte_cocos: lapte cocos
+          mustar: mustar
+          usturoi: usturoi
+          boia_dulce: boia
+          oregano: oregano
+          busuioc_uscat: busuioc
+          curry: curry
+          unt: unt=
+          patrunjel: patrunj
+          spanac_congelat: spanac
+          legume_congelate: amestec legume|mix legume|legume mix|legume congelat|mexican
+          creveti: crevet
+          legume_ciorba: legume ciorb|amestec ciorb|mix ciorb
+          bors: bors=
+          leustean: leustean
+          smantana_20: smantan 20|smantan=
+          otet: otet
+          chorizo: chorizo
+          fasole_alba: fasole alb
+          lapte: lapte 3|lapte uht|lapte consum|lapte integral|lapte proaspat|lapte pasteurizat
+          zahar: zahar
+          scortisoara: scortis
+          chimion: chimion|chimen
+          faina: faina
+          gris: gris=
+          bulgur: bulgur
+          chifle: chifl|bulcut
+          praf_copt: praf copt
+          linte_verde: linte verde
+          cascaval: cascaval
+          branza_vaci: branza vac|branza proaspat|cottage
+          crema_branza: crema branz|branza crema|philadelphia
+          carne_porc_tocata: tocat porc|carne tocat|tocatura
+          bacon: bacon
+          sunca: sunca
+          somon_afumat: somon afum
+          vinete: vinete|vanata
+          conopida: conopid
+          varza_murata: varza murat|varza acra
+          fasole_verde: fasole verde|fasole pastai
+          ceapa_verde: ceapa verde
+          ghimbir: ghimbir|ginger
+          menta: menta=
+          curcuma: curcum|turmeric
+          miere: miere
+          nuci: nuci|miez nuc
+          mei: mei=
+          pere: pere=
+          bautura_soia: bautura soia|soia drink|lapte soia
+          bautura_ovaz: bautura ovaz|ovaz drink|lapte ovaz
+          bautura_orez: bautura orez|orez drink|lapte orez
+          prune_uscate: prune
+          banane: banan
+          unt_arahide: unt arahid
+          arahide: arahide
+          seminte_dovleac: seminte dovleac
+          dovleac: dovleac
+          hrisca: hrisca
+          faina_naut: faina naut
+          naut_uscat: naut
+          curmale: curmal
+          caise_uscate: caise uscat|caise deshidrat
+          pesmet: pesmet
+          iaurt_soia: iaurt soia|soia iaurt|soia natur
+          stafide: stafid
+          migdale: migdal
+          pasta_tomate: pasta tomat|pasta rosii|bulion
+          rosii_pasate: pasat|passat
+          soia_texturata: soia textur|soia cuburi|soia granul
+          fasole_neagra: fasole neagr|black beans
+          cartofi_dulci: cartof dulc|batat
+          tofu_afumat: tofu afum
+          praz: praz
+          telina: telina
+          marar: marar
+          taitei_orez: taitei orez|noodles orez|paste orez|vermicel orez
+          pastrav: pastrav
+          macrou: macrou
+          vita_bucati: vita=|vitel|manzat
+          ulei_susan: ulei susan
+          lapte_fl: lapte lactoz
+          iaurt_fl: iaurt lactoz
+          smantana_fl: smantan lactoz
+          unt_fl: unt= lactoz
+          telemea_fl: telemea lactoz
+          branza_vaci_fl: branza lactoz
+          cascaval_fl: cascaval lactoz
+          mozzarella_fl: mozzarel lactoz
+          crema_branza_fl: crema lactoz
+          branza_vegetala: branz vegan|branz vegetal|vegan felii|vegan ras|violife
+          crema_vegetala: crema vegetal|gatit vegetal|crema soia|crema gatit
+          margarina: margarin
+          paine_fg: paine gluten
+          paste_fg: paste gluten|spaghet gluten|penne gluten|fusilli gluten
+          lipie_fg: lipie gluten|lipii gluten|tortil gluten|wrap gluten
+          chifle_fg: chifl gluten
+          ovaz_fg: ovaz gluten
+          faina_fg: faina gluten
+          pesmet_fg: pesmet gluten
+          sos_soia_fg: sos soia gluten
+          praf_copt_fg: praf copt gluten
+          """
+
+          URL = urllib.parse.urlsplit(BASE)
+          PEM = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----\n?", re.S)
+          REF = re.compile(rb"&#(x[0-9a-fA-F]+|[0-9]+);")
+          CTX = ssl.create_default_context()  # verificarea certificatului ramane PORNITA
+          LOCK = threading.Lock()
+          errors, samples = [], {}
+
+          # ---------- certificatul Monitorului (la fel ca in robot) ----------
+
+          def openssl(args, data=b""):
+              return subprocess.run(["openssl"] + args, input=data, capture_output=True, timeout=30)
+
+          def certs_in(raw):
+              out = raw.decode("latin-1")
+              if "BEGIN CERTIFICATE" not in out:
+                  for cmd in (["x509", "-inform", "DER"], ["pkcs7", "-inform", "DER", "-print_certs"]):
+                      r = openssl(cmd, raw)
+                      if r.returncode == 0:
+                          out = r.stdout.decode("latin-1")
+                          break
+              return PEM.findall(out)
+
+          def trusted(cert, helpers):
+              return openssl(["verify", "-untrusted", helpers], cert.encode()).returncode == 0
+
+          def fix_chain():
+              """Monitorul trimite alt certificat intermediar. Il luam pe cel corect de la adresa scrisa in
+              certificat si il acceptam doar daca duce la o autoritate in care sistemul are deja incredere."""
+              host, port = URL.hostname, URL.port or 443
+              try:
+                  with socket.create_connection((host, port), timeout=20) as s:
+                      with CTX.wrap_socket(s, server_hostname=host):
+                          return
+              except ssl.SSLCertVerificationError as e:
+                  why = e.verify_message
+              shown = openssl(["s_client", "-connect", "%s:%d" % (host, port), "-servername", host])
+              found = PEM.findall(shown.stdout.decode("latin-1"))
+              if not found:
+                  raise RuntimeError("nu am primit certificatul serverului; " + why)
+              leaf, got = found[0], []
+              current = leaf
+              folder = tempfile.mkdtemp()
+              helpers, good = os.path.join(folder, "helpers.pem"), os.path.join(folder, "good.pem")
+              for _ in range(4):
+                  info = openssl(["x509", "-noout", "-ext", "authorityInfoAccess"], current.encode())
+                  link = re.search(r"CA Issuers - URI:(http://\S+)", info.stdout.decode("latin-1"))
+                  if not link:
+                      break
+                  with urllib.request.urlopen(link.group(1), timeout=20) as r:
+                      new = certs_in(r.read(200000))
+                  if not new:
+                      break
+                  got += new
+                  current = new[0]
+                  with open(helpers, "w") as f:
+                      f.write("".join(got))
+                  if trusted(leaf, helpers):
+                      with open(good, "w") as f:
+                          f.write("".join(c for c in got if trusted(c, helpers)))
+                      CTX.load_verify_locations(cafile=good)
+                      return
+              raise RuntimeError("certificatul nu a putut fi verificat; " + why)
+
+          # ---------- cereri si XML ----------
+
+          def note(message):
+              with LOCK:
+                  if len(errors) < 200:
+                      errors.append(message)
+              print("eroare:", message, flush=True)
+
+          def time_left():
+              return LIMIT - (time.monotonic() - START)
+
+          def fetch(url):  # reincearca la erori de retea, 429, 5xx si "too many clients", cat timp mai e timp
+              req = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": "application/xml"})
+              status, body = 0, b""
+              for wait in (3, 15, 45, None):
+                  if time_left() <= 0:
+                      break
+                  time.sleep(PAUSE)
+                  try:
+                      with urllib.request.urlopen(req, timeout=TIMEOUT, context=CTX) as r:
+                          status, body = r.status, r.read()
+                      if b"too many clients" in body[:2000]:
+                          status, body = 503, b""
+                  except urllib.error.HTTPError as e:
+                      status, body = e.code, b""
+                  except Exception as e:
+                      status, body = 0, b""
+                      print("eroare de retea:", e, flush=True)
+                  if status == 200 or wait is None or (status and status < 500 and status != 429):
+                      break
+                  time.sleep(max(0, min(wait * RETRY, time_left())))
+              return status, body
+
+          def xml_root(data):  # Monitorul pune uneori in nume caractere pe care XML nu le accepta
+              def keep(m):
+                  code = m.group(1)
+                  n = int(code[1:], 16) if code[:1] == b"x" else int(code)
+                  return m.group(0) if n >= 32 or n in (9, 10, 13) else b""
+              return ET.fromstring(REF.sub(keep, data))
+
+          def get_root(url, what, splittable=False):
+              status, body = fetch(url)
+              if status == 200:
+                  try:
+                      return xml_root(body), body, status
+                  except ET.ParseError:
+                      status = -1
+              if not (splittable and status in (400, 413, 414)):  # o cerere prea mare se imparte
+                  note("%s: HTTP %s" % (what, status))
+              return None, b"", status
+
+          def sample(key, body):  # primele caractere din raspuns, ca sa pot repara daca formatul e altul
+              with LOCK:
+                  samples.setdefault(key, body[:1500].decode("utf-8", "replace"))
+
+          def tag(el):
+              return el.tag.rsplit("}", 1)[-1]
+
+          def child(el, name):
+              return next((c for c in el if tag(c) == name), None)
+
+          def text(el, *path):
+              for name in path:
+                  el = None if el is None else child(el, name)
+              return (el.text or "").strip() if el is not None else ""
+
+          # ---------- nume si potriviri ----------
+
+          def norm(s):
+              s = unicodedata.normalize("NFD", s.lower())
+              s = "".join(c for c in s if not unicodedata.combining(c))
+              return re.sub(r"[^a-z0-9]+", " ", s).split()
+
+          def has(words, stem):
+              if stem.endswith("="):
+                  return stem[:-1] in words
+              if stem.isdigit():  # "3" sau "20" nu trebuie sa prinda "200g"
+                  return any(re.match(stem + r"(?![0-9])", w) for w in words)
+              return any(w.startswith(stem) for w in words)
+
+          def matches(words, alternatives):
+              return any(all(has(words, s) for s in alt) for alt in alternatives)
+
+          PATTERNS = {}
+          for line in WORDS.split("\n"):
+              if ":" in line:
+                  key, rest = line.split(":", 1)
+                  PATTERNS[key.strip()] = [alt.split() for alt in rest.split("|") if alt.split()]
+
+          # ---------- catalogul ----------
+
+          def catalog(endpoint, query, what, key=None):  # None = cererea nu a reusit
+              root, body, _ = get_root("%s/%s?%s" % (BASE, endpoint, query), what)
+              if root is None:
+                  return None
+              if key:
+                  sample(key, body)
+              return [(text(e, "Id"), text(e, "Name")) for e in root.iter()
+                      if tag(e) == "CatalogProduct" and text(e, "Id")]
+
+          def build_catalog():
+              products, lists = {}, {}
+
+              def add(pid, name, source, cat=""):
+                  p = products.setdefault(pid, {"nume": name, "cat": cat, "surse": set()})
+                  p["surse"].add(source)
+                  p["cat"] = p["cat"] or cat
+
+              root, body, _ = get_root(BASE + "/GetProductCategoriesNetwork", "categorii")
+              cats = {}
+              if root is not None:
+                  sample("categorii", body)
+                  cats = {text(e, "Id"): text(e, "Name") for e in root.iter()
+                          if tag(e).endswith("Category") and text(e, "Id")}
+                  if not cats:
+                      note("categorii: format necunoscut")
+              in_a_row = [0]
+
+              def by_category(c):
+                  if in_a_row[0] >= 5:  # adresa pe categorii nu merge: nu o mai incercam
+                      return c, None
+                  rows = catalog("GetCatalogProductsByNameNetwork", "CSVcategids=" + urllib.parse.quote(c), "categoria " + c)
+                  with LOCK:
+                      in_a_row[0] = in_a_row[0] + 1 if rows is None else 0
+                  return c, rows
+
+              with ThreadPoolExecutor(3) as pool:
+                  for c, rows in pool.map(by_category, list(cats)):
+                      for pid, name in rows or []:
+                          add(pid, name, "categorie", cats[c])
+              oug = catalog("GetCatalogProductsByNameNetworkOUG", "", "lista de alimente de baza", "oug")
+              for pid, name in oug or []:
+                  add(pid, name, "oug")
+              for n, (key, label, net) in enumerate(CHAINS):
+                  rows = catalog("GetCatalogProductsByNameNetwork", "chain=" + urllib.parse.quote(net), label + " catalog")
+                  if n == 0 and rows is None and oug is None and not cats:
+                      return None  # niciun catalog nu raspunde: Monitorul nu merge acum
+                  rows = rows or []
+                  lists[key] = {pid for pid, _ in rows}
+                  for pid, name in rows:
+                      add(pid, name, "lant:" + key)
+              for p in products.values():
+                  p["words"] = norm(p["nume"])
+                  p["fresh"] = " ".join(norm(re.sub(r"(?i)\s*-\s*altele\s*$", "", p["cat"]))) in FRESH
+              diag = {"categorii": len(cats), "oug": len(oug or []), "produse": len(products),
+                      "din_categorii": sum("categorie" in p["surse"] for p in products.values()),
+                      "din_liste_lant": {k: len(v) for k, v in lists.items()}}
+              return products, lists, diag
+
+          # ---------- preturile ----------
+
+          def is_promo(value):
+              return value.strip().lower() not in ("", "0", "false", "nu")
+
+          def most_common(values):  # la egalitate, cea mai mica valoare
+              return sorted(Counter(values).items(), key=lambda kv: (-kv[1], kv[0]))[0][0] if values else None
+
+          def day(d):
+              return d[6:10] + d[3:5] + d[0:2]
+
+          def absorb(root, net, zone, state):
+              for store in root.iter():
+                  if tag(store) != "RetailStore":
+                      continue
+                  if net not in (text(store, "Retailnetwork", "Id"), text(store, "Retailnetwork", "Name")):
+                      continue
+                  sid = text(store, "Id")
+                  state["stores"].add(sid)
+                  if zone == "centru":
+                      state["central"].add(sid)
+                  listed = child(store, "Products")
+                  for p in (listed if listed is not None else []):
+                      pid = text(p, "Catprod", "Id")
+                      try:
+                          price = float(text(p, "Price") or 0)
+                      except ValueError:
+                          continue
+                      if price <= 0 or not pid:
+                          continue
+                      key = (sid, pid)
+                      if key not in state["seen"] or price < state["seen"][key][0]:
+                          state["seen"][key] = (price, text(p, "Promo"), text(p, "Name"), text(p, "Pricedate")[:10],
+                                                text(p, "Unit"), text(p, "Catprod", "Prodcateg", "Name"), text(p, "Brand"))
+
+          def price_query(zone, lat, lon, ids, net, label, state):
+              if state["in_a_row"] >= 8 or time_left() <= 0:  # oprit: erori la rand sau prea mult timp
+                  with LOCK:
+                      state["lost"] += len(ids)
+                  return
+              query = urllib.parse.urlencode({"lat": lat, "lon": lon, "buffer": "5000", "csvnetworkids": net,
+                                              "csvprodids": ",".join(ids), "OrderBy": "price"}, safe=",")
+              root, body, status = get_root(BASE + "/GetStoresForProductsByLatLon?" + query,
+                                            "%s preturi %s" % (label, zone), splittable=len(ids) > 1)
+              if root is not None:
+                  if b"<RetailStore>" in body:
+                      sample("preturi", body)
+                  with LOCK:
+                      state["in_a_row"] = 0
+                      state["ok"] += 1
+                      absorb(root, net, zone, state)
+              elif status in (400, 413, 414) and len(ids) > 1:  # prea multe odata: injumatatim
+                  half = len(ids) // 2
+                  price_query(zone, lat, lon, ids[:half], net, label, state)
+                  price_query(zone, lat, lon, ids[half:], net, label, state)
+              else:
+                  with LOCK:
+                      state["in_a_row"] += 1
+                      state["lost"] += len(ids)
+
+          def prepare(key, products, lists, targets):  # ce produse intrebam pentru un lant
+              cand = {}
+              for pid, p in products.items():
+                  if not ({"categorie", "oug"} & p["surse"] or pid in lists[key]):
+                      continue
+                  ings = [i for i, alternatives in targets if matches(p["words"], alternatives)]
+                  if ings or "oug" in p["surse"] or p["fresh"]:
+                      cand[pid] = ings
+              return {"tinte": [i for i, _ in targets], "cand": cand, "seen": {}, "stores": set(),
+                      "central": set(), "lost": 0, "ok": 0, "in_a_row": 0}
+
+          def to_ask(state, products, first):
+              if first:
+                  return sorted(state["cand"])
+              # in celelalte zone: doar ce nu am gasit inca si ne mai poate folosi
+              seen = {pid for _, pid in state["seen"]}
+              covered = {i for pid in seen for i in state["cand"].get(pid, [])}
+              return sorted(pid for pid, ings in state["cand"].items() if pid not in seen and
+                            ("oug" in products[pid]["surse"] or products[pid]["fresh"] or any(i not in covered for i in ings)))
+
+          def ask(zone, lat, lon, ids, net, label, state):
+              state["in_a_row"] = 0
+              jobs = [ids[i:i + CHUNK] for i in range(0, len(ids), CHUNK)]
+              print(label, zone, "-", len(ids), "produse,", len(jobs), "cereri", flush=True)
+              with ThreadPoolExecutor(3) as pool:
+                  list(pool.map(lambda j: price_query(zone, lat, lon, j, net, label, state), jobs))
+
+          def summarize(key, state, products, lists):
+              cand = state["cand"]
+              by_pid = {}
+              for (sid, pid), rec in state["seen"].items():
+                  by_pid.setdefault(pid, []).append((sid, rec))
+              rows = []
+              for pid, recs in sorted(by_pid.items()):
+                  if pid not in cand:
+                      continue
+                  p = products[pid]
+                  normal = [r[0] for _, r in recs if not is_promo(r[1])]
+                  promo = [r[0] for _, r in recs if is_promo(r[1])]
+                  central = [r[0] for s, r in recs if s in state["central"] and not is_promo(r[1])]
+                  sources = [s for s in ("categorie", "oug") if s in p["surse"]] + (["lant"] if pid in lists[key] else [])
+                  rows.append({"id": pid, "ing": cand[pid], "nume": p["nume"],
+                               "cat": most_common([r[5] for _, r in recs if r[5]]) or p["cat"], "surse": sources,
+                               "magazin": most_common([r[2] for _, r in recs if r[2]]) or "",
+                               "unitate": most_common([r[4] for _, r in recs if r[4]]) or "",
+                               "marca": most_common([r[6] for _, r in recs if r[6]]) or "",
+                               "pret": most_common(normal), "nr": len(normal),
+                               "promo": most_common(promo), "nr_promo": len(promo),
+                               "semn_promo": next((r[1] for _, r in recs if is_promo(r[1])), ""),
+                               "data": max((r[3] for _, r in recs), key=day),
+                               "pret_centru": most_common(central), "nr_centru": len(central)})
+              return {"tinte": state["tinte"], "candidati": len(cand), "magazine": len(state["stores"]),
+                      "magazine_centru": len(state["central"]), "cereri_reusite": state["ok"],
+                      "nepreluate": state["lost"], "produse": rows}
+
+          # ---------- rularea ----------
+
+          def write(lines):
+              out = "\n".join(lines) + "\n"
+              print(out, flush=True)
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as f:
+                      f.write(out)
+
+          result = {"generat": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "zone": ZONES,
+                    "diag": {}, "erori": errors, "mostre": samples, "lanturi": {}}
+
+          def save():
+              with open(OUT + ".tmp", "w", encoding="utf-8") as f:
+                  json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
+              os.replace(OUT + ".tmp", OUT)
+
+          try:
+              if BASE.startswith("https"):
+                  fix_chain()
+          except Exception as e:
+              note("certificat: %s" % e)
+              save()
+              write(["## ❌ Nu pot citi Monitorul", "", "```", "\n".join(textwrap.wrap(str(e), 40)), "```"])
+              sys.exit(1)
+
+          with open("date.json", encoding="utf-8") as f:
+              ingredients = json.load(f)["ingredients"]
+          with open("harta-monitor.json", encoding="utf-8") as f:
+              tracked = json.load(f)["produse"]
+
+          def alternatives(ing):
+              return PATTERNS.get(ing["id"]) or [norm(ing["name"])[:1] or [ing["id"]]]
+
+          def stop(message):
+              note(message)
+              save()
+              write(["## ❌ Nu pot citi Monitorul", "", "```", "\n".join(textwrap.wrap(message, 40)), "```"])
+              sys.exit(1)
+
+          built = build_catalog()
+          if built is None:
+              stop("Monitorul nu raspunde acum. Incearca din nou peste cateva ore.")
+          products, lists, result["diag"] = built
+          states = {}
+          for key, label, net in CHAINS:
+              targets = [(i["id"], alternatives(i)) for i in ingredients if i["id"] not in tracked.get(key, {})]
+              states[key] = prepare(key, products, lists, targets)
+
+          # intai zona pe care o citeste robotul, pentru toate lanturile; apoi restul zonelor
+          failed = 0
+          for z, (zone, lat, lon) in enumerate(ZONES):
+              for key, label, net in CHAINS:
+                  state = states[key]
+                  ids = to_ask(state, products, z == 0) if failed < 3 else []
+                  if ids:
+                      before = state["ok"]
+                      ask(zone, lat, lon, ids, net, label, state)
+                      if time_left() > 0:  # trei treceri la rand fara niciun raspuns: Monitorul nu merge
+                          failed = failed + 1 if state["ok"] == before else 0
+                  result["lanturi"][key] = summarize(key, state, products, lists)
+                  save()
+          if time_left() <= 0:
+              result["diag"]["oprit"] = "timp"
+          elif failed >= 3:
+              result["diag"]["oprit"] = "monitor"
+          save()
+
+          table = []
+          for key, label, net in CHAINS:
+              data = result["lanturi"][key]
+              found = {i for row in data["produse"] for i in row["ing"]}
+              table.append("| %s | %d | %d | %d |" % (label, len(data["tinte"]), len(found), data["magazine"]))
+
+          total = sum(len(d["produse"]) for d in result["lanturi"].values())
+          report = ["## %s Preturi adunate" % ("✅" if total else "❌"), "",
+                    "| Lant | Ingrediente cautate | cu produse gasite | Magazine |", "|---|---|---|---|"] + table
+          report += ["", "Produsele gasite se verifica inainte sa intre in aplicatie."]
+          lost = sum(d["nepreluate"] for d in result["lanturi"].values())
+          if result["diag"].get("oprit") == "timp":
+              report += ["", "⏱️ S-a oprit la limita de timp. Fisierul contine ce a apucat sa adune."]
+          elif result["diag"].get("oprit") == "monitor":
+              report += ["", "⚠️ Monitorul nu mai raspundea, asa ca m-am oprit."]
+          if errors or lost:
+              report += ["", "⚠️ Erori: %d, produse fara raspuns: %d" % (len(errors), lost)]
+              report += ["- " + e for e in errors[:5]]
+          if total:
+              report += ["", "**Acum:** mai jos, la **Artifacts**, apasa **preturi-complet** si trimite fisierul in chat."]
+          write(report)
+          sys.exit(0 if total else 1)
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: preturi-complet
+          path: preturi-complet.json
+          retention-days: 14
+          if-no-files-found: ignore
