@@ -50,7 +50,8 @@ Aplicație web care rulează pe iPhone (inclusiv fără internet), găzduită gr
 - Arată pe fiecare rețetă kcal, proteine, glucide, grăsimi și fibre estimate de persoană, plus media pe zi pentru mesele din plan.
 - Arată „Autonomie maximă”: câte zile ai putea acoperi cu același buget în mod economie (până la 30, apoi „peste 30 de zile”). Nu e mai mică decât planul și se reface când schimbi cămara sau un preț.
 - Rezultatele au două file, „Cumpărături” și „Meniu”. Zilele au dată (de la ziua în care ai făcut planul sau, dacă apeși mai târziu „Am făcut cumpărăturile”, de atunci), iar ziua de azi e evidențiată și deschisă. Celelalte zile sunt pliate, cu numele felurilor.
-- Arată de când sunt prețurile de bază (`pricesDate` din `date.json`); un preț editat de peste 2 luni primește un avertisment.
+- Arată de când sunt prețurile de bază (`pricesDate` din `date.json`) și, dacă robotul a adus prețuri din Monitor, data lor („unele din … (Monitorul Prețurilor)”); un preț editat de peste 2 luni primește un avertisment.
+- Prețurile legate de un produs din Monitorul Prețurilor (499 din 745 la 02.01.2027) se actualizează singure, o dată pe zi, cu prețurile din București (vezi „Robotul zilnic de prețuri”).
 - Orașul: în formular alegi orașul în care faci cumpărăturile (București sau o reședință de județ). E obligatoriu la „Calculează planul” și la schimbarea unui preț, se ține minte pe telefon și apare în rândul de sus, lângă buget, și în fereastra de preț. Un preț aprobat se aplică doar în orașul lui; celelalte produse au prețul de bază, cules mai ales din București (în alt oraș scrie asta lângă numele magazinului).
 - Prânzul și cina nu folosesc rețete de mic dejun (doar dacă filtrele nu lasă niciun fel principal).
 - Dacă bugetul acoperă mai puțin de jumătate din mesele cerute, sus apare „Buget prea mic”, cu cât se poate acoperi; lista rămâne dedesubt. Dacă nu ajunge nici pentru o masă, apare doar mesajul.
@@ -65,6 +66,11 @@ Aplicație web care rulează pe iPhone (inclusiv fără internet), găzduită gr
        Urci fișierele pe GitHub → „Verifică fișierele” le
        testează → GitHub Pages le publică. sw.js ține o copie
        în telefon, pentru net slab și fără internet.
+
+       ROBOTUL ZILNIC (GitHub Actions, fără parole)
+       Monitorul Prețurilor → robot-preturi.py (pentru
+       produsele din harta-monitor.json) → preturi-zilnice.json
+       → publicat la loc pe GitHub Pages.
                   │
                   ▼
     1. EMIȚĂTOR (formularul din index.html)
@@ -85,6 +91,8 @@ Aplicație web care rulează pe iPhone (inclusiv fără internet), găzduită gr
     3. DATE
        a) date.json: magazine, ingrediente, prețuri de
           bază, feluri și rețete.
+          preturi-zilnice.json (scris doar de robot): prețuri
+          de azi din Monitor, puse peste cele de bază.
        b) Firebase, comune tuturor (citește oricine,
           scriu doar conturile cu parolă):
             preturi/comune, preturi/oras_…  prețuri aprobate
@@ -134,6 +142,9 @@ Aplicație web care rulează pe iPhone (inclusiv fără internet), găzduită gr
 - `README.md` — această schiță și regulile aplicației.
 - `index.html` — structura ecranului și aspectul vizual (CSS inclus): Emițătorul, Receptorul, fereastra de editare a prețurilor, meniul (Despre, Ghid, Sfaturi, Contact), pagina de admin și ecranul de deschidere.
 - `app.js` — logica aplicației: conectează formularul, Motorul de calcul, datele, prețurile comune și afișarea.
+- `harta-monitor.json` — pentru fiecare ingredient și magazin, produsul exact din Monitor pe care îl urmărește robotul (cu cât conține, și prețul și gramajul din `date.json` la momentul legării).
+- `robot-preturi.py` — robotul zilnic de prețuri (Python fără nimic de instalat).
+- `preturi-zilnice.json` — îl scrie doar robotul. Nu se urcă niciodată de mână.
 - `date.json` — baza de date editabilă manual:
   - **magazine** și **bucătării:** identificator și nume
   - **ingrediente:** nume, unitate/cantitate standard, preț estimativ de bază per magazin, kcal, proteine, glucide, grăsimi, fibre, etichete de excludere (alergeni/tip produs). `kcal`, `protein`, `carbs` (glucide, fără fibre), `fat` (grăsimi) și `fiber` sunt per 100 g sau 100 ml (la `buc`, per bucată); `kcal` e aproximativ, pentru produsul crud sau uscat (carnea cu os include osul, la conserve se numără doar partea scursă). Dacă lipsește `kcal`, `carbs` sau `fat` la un ingredient, rețeta nu afișează valoarea respectivă.
@@ -146,13 +157,24 @@ Aplicație web care rulează pe iPhone (inclusiv fără internet), găzduită gr
 - `icon-192.png` / `icon-512.png` — iconițele aplicației (ecranul principal și fila din browser).
 - `logo-*.png.png` — siglele magazinelor.
 - `Retete noi Chibzuit.md` — rețetele adăugate (fără lapte și ouă, apoi Confort), cu sursele lor.
-- `.github/workflows/` — unelte care adună prețuri din Monitorul Prețurilor într-un fișier de descărcat (se pornesc din tab-ul Actions și nu schimbă nimic în aplicație) și `verifica.yml`, care verifică singură fișierele la fiecare încărcare.
+- `.github/workflows/` — `preturi-zilnice.yml` (robotul zilnic), unelte care adună prețuri din Monitorul Prețurilor într-un fișier de descărcat (se pornesc din tab-ul Actions și nu schimbă nimic în aplicație) și `verifica.yml`, care verifică singură fișierele la fiecare încărcare.
 
 ## Verificarea automată la încărcare
 - După fiecare încărcare, în tab-ul Actions apare „Verifică fișierele”. Verde = în regulă. X roșu (și e-mail de la GitHub) = un fișier e stricat: deschide rularea, citește mesajul și urcă fișierul corectat.
 - Verificarea nu oprește publicarea, doar anunță. De aceea urcă fișierele toate deodată și uită-te la rezultat.
 
+## Robotul zilnic de prețuri
+- Pornește în fiecare zi în jurul orei 13 (GitHub poate întârzia) și când se urcă robotul sau harta; manual: Actions → „Preturi zilnice” → Run workflow. La final, în rulare, apare un raport: ce s-a schimbat, ce a fost sărit și de ce.
+- Reguli: doar prețuri fără promoție; un salt de peste 30% față de `date.json` nu se ia; un produs lipsă își păstrează prețul cel mult 14 zile; dacă vin sub jumătate din prețuri, nu scrie nimic și rularea apare cu X roșu.
+- Aplicația folosește prețul robotului doar cât prețul și gramajul din `date.json` sunt cele din hartă. Un preț schimbat de mână în `date.json` rămâne, iar robotul nu mai atinge acea căsuță până se actualizează harta.
+- La fiecare schimbare de prețuri sau gramaje în `date.json`, actualizează și `harta-monitor.json` (`baza`, `k`, eventual produsul).
+- Corecturile din aplicație: în București, o corectură rămâne până când Monitorul schimbă apoi prețul acelui produs. În celelalte orașe, robotul nu le atinge.
+- Oprire: Actions → „Preturi zilnice” → „...” → Disable workflow. Ca aplicația să revină la prețurile din `date.json`, șterge și `preturi-zilnice.json` (un telefon fără internet mai poate arăta copia salvată).
+- Sursa (Monitorul Prețurilor) rămâne afișată în aplicație. Înainte de o variantă plătită, cere acordul scris al Consiliului Concurenței pentru folosirea datelor.
+
 ## Actualizarea lunară a prețurilor
+Pentru prețurile pe care robotul nu le urmărește (produse negăsite în Monitor sau cu preț din altă sursă) și pentru verificare.
+
 1. O dată pe lună: Actions → „Aduna preturi” → Run workflow (și „Aduna preturi speciale” pentru produsele fără lactoză, gluten sau vegetale).
 2. Descarcă arhivele de la finalul rulării (`preturi-candidati`, `preturi-speciale`) și trimite-le lui Claude.
 3. Primești lista scurtă cu ce s-a schimbat; după ce o aprobi, primești `date.json` cu prețurile noi și `pricesDate` actualizat.
@@ -296,8 +318,8 @@ service cloud.firestore {
 **Parolă uitată:** e-mailul de resetare nu poate ajunge la adresele `@example.com`. În Authentication → Users șterge contul, adaugă-l din nou cu aceeași adresă și altă parolă, apoi pune noul UID în reguli și apasă Publish.
 
 ## Reguli pentru orice modificare făcută cu AI
-1. Păstrează separarea clară: datele de bază stau în `date.json`, prețurile actualizate din aplicație în Firebase, logica în `app.js`, interfața în `index.html`.
-2. Totul rămâne gratuit, fără abonamente. Serviciile externe sunt Firebase (planul gratuit), pentru prețurile comune și statisticile anonime, și reCAPTCHA, pentru App Check; aplicația merge și fără internet.
+1. Păstrează separarea clară: datele de bază stau în `date.json`, prețurile zilnice din Monitor în `preturi-zilnice.json` (scris doar de robot), prețurile actualizate din aplicație în Firebase, logica în `app.js`, interfața în `index.html`.
+2. Totul rămâne gratuit, fără abonamente. Serviciile externe sunt Firebase (planul gratuit), pentru prețurile comune și statisticile anonime, reCAPTCHA, pentru App Check, și GitHub Actions (gratuit la depozite publice), pentru robotul de prețuri; aplicația merge și fără internet.
 3. Folosește doar căi relative (`./`) în cod, `manifest.json` și `sw.js` pentru compatibilitate cu GitHub Pages.
 4. Când modifici codul sau datele, actualizează numărul versiunii de cache din `sw.js`.
 5. Pentru modificări mici, arată exact unde și ce se schimbă; fișiere complete doar la cerere sau când e cu adevărat necesar și sigur.

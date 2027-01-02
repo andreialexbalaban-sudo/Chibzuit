@@ -1,12 +1,15 @@
-const CACHE_NAME = "buget-mancare-v82";
+const CACHE_NAME = "buget-mancare-v83";
 // Din aceste patru fișiere e făcută aplicația. Se folosesc și se salvează doar împreună,
 // ca să nu se amestece o versiune veche cu una nouă
 const APP_FILES = ["./index.html", "./app.js", "./date.json", "./en.js"];
 const FILES_TO_CACHE = ["./", "./manifest.json", ...APP_FILES];
 // Cât așteptăm rețeaua până pornim din copia salvată
 const NETWORK_WAIT_MS = 3000;
-// Logouri și iconițe: dacă lipsește vreuna, actualizarea tot se instalează
-const OPTIONAL_LOGOS = [
+// Prețurile robotului: aplicația nu stă după ele, deci pe net slab vine repede copia salvată
+const PRICES_WAIT_MS = 1000;
+// Prețurile robotului, logouri și iconițe: dacă lipsește vreunul, actualizarea tot se instalează
+const OPTIONAL_FILES = [
+  "./preturi-zilnice.json",
   "./icon-192.png",
   "./icon-512.png",
   "./logo-lidl.png.png",
@@ -22,7 +25,7 @@ self.addEventListener("install", (event) => {
       // "reload": copia se face din fișierele de pe site, nu din cache-ul browserului
       await cache.addAll(FILES_TO_CACHE.map((url) => new Request(url, { cache: "reload" })));
       await Promise.allSettled(
-        OPTIONAL_LOGOS.map((url) =>
+        OPTIONAL_FILES.map((url) =>
           fetch(url).then((res) => {
             if (res.ok) return cache.put(url, res);
           })
@@ -46,8 +49,8 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
-function afterWait() {
-  return new Promise((resolve) => setTimeout(resolve, NETWORK_WAIT_MS, null));
+function afterWait(ms = NETWORK_WAIT_MS) {
+  return new Promise((resolve) => setTimeout(resolve, ms, null));
 }
 
 // Deschiderea aplicației: cele patru fișiere noi dacă vin în 3 secunde, altfel cele salvate.
@@ -78,8 +81,8 @@ function openApp(event) {
   });
 }
 
-// Restul (logouri, iconițe): rețeaua întâi; dacă întârzie sau nu răspunde, copia salvată
-function networkFirst(event) {
+// Restul (prețurile robotului, logouri, iconițe): rețeaua întâi; dacă întârzie sau nu răspunde, copia salvată
+function networkFirst(event, wait) {
   const network = fetch(event.request).then((response) => {
     if (response.ok) {
       const copy = response.clone();
@@ -88,7 +91,7 @@ function networkFirst(event) {
     return response;
   });
   event.waitUntil(network.catch(() => {}));
-  return Promise.race([network.catch(() => null), afterWait()]).then(
+  return Promise.race([network.catch(() => null), afterWait(wait)]).then(
     async (response) => response || (await caches.match(event.request)) || network
   );
 }
@@ -115,6 +118,6 @@ self.addEventListener("fetch", (event) => {
     // app.js, date.json și en.js vin din același loc ca pagina care le cere
     event.respondWith(launch.then((files) => files[index].clone(), () => fetch(event.request)));
   } else {
-    event.respondWith(networkFirst(event));
+    event.respondWith(networkFirst(event, url.pathname.endsWith("/preturi-zilnice.json") ? PRICES_WAIT_MS : NETWORK_WAIT_MS));
   }
 });

@@ -397,6 +397,9 @@ const RECIPE_WAIT_DAYS = 7; // cât așteaptă o rețetă aprobarea
 const RECIPE_QUEUE_MAX = 300;
 const RECIPES_REFRESH_MS = 6 * 3600 * 1000; // lista aprobată se schimbă rar: nu o citim la fiecare revenire
 let baseRecipes = []; // din date.json
+let autoPrices = {}; // din preturi-zilnice.json, scris zilnic de robot: { magazin: { ingredient: { p, b, k, s } } }
+let autoDate = ""; // ziua în care robotul le-a luat din Monitor
+let autoStamp = ""; // se schimbă când se schimbă prețurile robotului
 let myRecipes = [];
 let sharedRecipes = {}; // „com_…” → rețetă aprobată
 let sendingRecipes = false;
@@ -562,16 +565,35 @@ function setSharedPrices(next, city = priceCity()) {
   applySharedPrices();
 }
 
-// Un preț comun e valabil doar cât timp prețul și gramajul din date.json nu s-au schimbat de la editare
-function validFor(o, storeId, ingId) {
+// Prețurile de azi din Monitor. Un fișier lipsă, stricat sau mai vechi decât date.json nu se folosește
+function useAutoPrices(file) {
+  if (!file || typeof file.preturi !== "object" || !(file.data >= appData.pricesDate)) return;
+  autoPrices = file.preturi;
+  autoDate = file.data;
+  autoStamp = textStamp(JSON.stringify(autoPrices));
+}
+
+// Prețul robotului pentru o căsuță; null dacă prețul sau gramajul din date.json nu mai sunt cele de atunci
+function autoPrice(ing, storeId) {
+  const a = autoPrices?.[storeId]?.[ing?.id];
+  return a && a.p > 0 && a.b === ing.prices?.[storeId] && a.k === ing.packSize ? a : null;
+}
+
+// Prețul de acum fără corecturile oamenilor: cel din Monitor, altfel cel din date.json
+const basePrice = (ing, storeId) => autoPrice(ing, storeId)?.p ?? ing.prices?.[storeId] ?? null;
+
+// Un preț comun e valabil doar cât timp prețul și gramajul din date.json nu s-au schimbat de la editare.
+// În București, dacă Monitorul a schimbat prețul într-o zi de după editare, câștigă Monitorul
+function validFor(o, storeId, ingId, city = priceCity()) {
   const ing = ingById[ingId];
   if (!o || !ing) return null;
   const samePrice = o.base === (ing.prices?.[storeId] ?? null);
   const sameSize = o.baseSize == null || o.baseSize === ing.packSize;
-  return samePrice && sameSize ? o : null;
+  const replaced = city === CAPITAL && o.at && autoPrice(ing, storeId)?.s > o.at.slice(0, 10);
+  return samePrice && sameSize && !replaced ? o : null;
 }
 
-const overrideIn = (prices, storeId, ingId) => validFor(prices?.[`${storeId}__${ingId}`], storeId, ingId);
+const overrideIn = (prices, storeId, ingId, city) => validFor(prices?.[`${storeId}__${ingId}`], storeId, ingId, city);
 
 function getOverride(storeId, ingId) {
   return overrideIn(sharedPrices, storeId, ingId);
@@ -587,11 +609,11 @@ function unitOf(o, ing) {
   return o.price / (o.bulk ? 1000 : o.size || ing.packSize);
 }
 
-// Prețul obișnuit: cel comun, altfel cel din date.json; null dacă nu există
+// Prețul obișnuit: cel comun, altfel cel din Monitor sau din date.json; null dacă nu există
 function usualUnit(storeId, ing) {
   const o = getOverride(storeId, ing.id);
   if (o) return unitOf(o, ing);
-  const base = ing.prices?.[storeId];
+  const base = basePrice(ing, storeId);
   return base == null ? null : base / ing.packSize;
 }
 
@@ -604,7 +626,7 @@ function getBrandPrice(storeId, ingId) {
   return usual === null || unitOf(o, ing) > usual ? o : null;
 }
 
-// În ordine: varianta ta, propunerea ta, media de marcă (cu bifa), prețul comun, date.json
+// În ordine: varianta ta, propunerea ta, media de marcă (cu bifa), prețul comun, Monitorul, date.json
 function priceSource(storeId, ingId) {
   const variant = myVariants[localKey(storeId, ingId)];
   if (variant) return { kind: "variant", o: variant };
@@ -621,7 +643,7 @@ function applySharedPrices() {
     ing.offers = {};
     for (const store of appData.stores) {
       const { o } = priceSource(store.id, ing.id);
-      const price = o ? o.price : ing.prices?.[store.id];
+      const price = o ? o.price : basePrice(ing, store.id);
       if (price == null) continue;
       const bulk = Boolean(o?.bulk);
       ing.offers[store.id] = { price, bulk, size: bulk ? 1000 : o?.size || ing.packSize };
@@ -706,11 +728,17 @@ function formatDateTime(iso) {
   return `${day}, ${d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" })}`;
 }
 
-// Data la care au fost luate prețurile din date.json (se schimbă la actualizarea lunară)
+// Data prețurilor din date.json; dacă robotul a adus altele din Monitor, spunem și asta
 function basePricesText() {
   const date = formatDate(appData.pricesDate);
   if (!date) return "";
-  return priceCity() === CAPITAL ? tr`Prețuri de bază din ${date}` : tr`Prețuri de bază din București, ${date}`;
+  const auto = autoDate && formatDate(autoDate);
+  if (priceCity() === CAPITAL) {
+    return auto ? tr`Prețuri din ${date}; unele din ${auto} (Monitorul Prețurilor)` : tr`Prețuri de bază din ${date}`;
+  }
+  return auto
+    ? tr`Prețuri de bază din București, ${date}; unele din ${auto} (Monitorul Prețurilor)`
+    : tr`Prețuri de bază din București, ${date}`;
 }
 
 function basePricesHtml() {
@@ -734,7 +762,7 @@ function updatedPriceHtml(storeId, ingId) {
   const ing = ingById[ingId];
   const otherSize = o.bulk || (o.size != null && o.size !== ing.packSize);
   const initialSize = otherSize ? tr` pentru ${listQty(ing.packSize, ingId)}` : "";
-  const initial = o.base === null ? "" : tr` (inițial ${formatLei(o.base)}${initialSize})`;
+  const initial = o.base === null ? "" : tr` (inițial ${formatLei(basePrice(ing, storeId))}${initialSize})`;
   const old = !mine && isOldPrice(o.at);
   const label = mine ? tr("Propunerea ta · așteaptă aprobare") : tr`Preț actualizat ${formatDate(o.at)}`;
   const warning = old ? tr(" · are peste 2 luni, verifică la raft") : "";
@@ -2261,7 +2289,7 @@ function showPriceStep() {
   revert.hidden = !override || override.base === null;
   revert.textContent = revert.hidden
     ? ""
-    : tr`Revino la inițial (${formatLei(override.base)} pentru ${formatQty(ing.packSize, ing.unit)})`;
+    : tr`Revino la inițial (${formatLei(basePrice(ing, storeId))} pentru ${formatQty(ing.packSize, ing.unit)})`;
   updatePriceActions();
   showVariantAsk(false);
   updateVariantRemove();
@@ -2575,8 +2603,8 @@ function proposalHtml(p, index) {
   const known = Boolean(ing && store && cityName(p.city) && p.price > 0 && p.size > 0);
   let details = `<span class="muted">Produs necunoscut în această versiune.</span>`;
   if (known) {
-    const current = overrideIn(adminPrices[p.city], p.store, p.ing);
-    const base = ing.prices?.[p.store] ?? null;
+    const current = overrideIn(adminPrices[p.city], p.store, p.ing, p.city);
+    const base = basePrice(ing, p.store);
     let now = "fără preț";
     if (current) now = offerText(current.price, current.size || ing.packSize, current.bulk, ing.unit);
     else if (base !== null) now = offerText(base, ing.packSize, false, ing.unit);
@@ -2634,8 +2662,8 @@ function variantAverage({ ing, store, fresh }) {
 }
 
 function variantHtml(g) {
-  const usual = overrideIn(adminPrices[g.city], g.store.id, g.ing.id);
-  const base = g.ing.prices?.[g.store.id] ?? null;
+  const usual = overrideIn(adminPrices[g.city], g.store.id, g.ing.id, g.city);
+  const base = basePrice(g.ing, g.store.id);
   const now = usual ? offerText(usual.price, usual.size || g.ing.packSize, usual.bulk, g.ing.unit)
     : base !== null ? offerText(base, g.ing.packSize, false, g.ing.unit) : "fără preț";
   const avg = variantAverage(g);
@@ -2956,6 +2984,8 @@ async function loadCityPrices(token, load) {
 async function decideProposal(p, approve) {
   if (approve) {
     const ing = ingById[p.ing];
+    // dacă Monitorul a schimbat prețul după propunere, data aprobării contează, altfel n-ar apărea
+    const outdated = p.city === CAPITAL && p.at && autoPrice(ing, p.store)?.s > p.at.slice(0, 10);
     adminPrices[p.city] = await writeSharedPrice(
       `${p.store}__${p.ing}`,
       {
@@ -2964,7 +2994,7 @@ async function decideProposal(p, approve) {
         bulk: p.bulk,
         base: ing.prices?.[p.store] ?? null,
         baseSize: ing.packSize,
-        at: p.at || new Date().toISOString()
+        at: (!outdated && p.at) || new Date().toISOString()
       },
       "admin",
       p.city
@@ -5278,7 +5308,7 @@ function atLeastCovered(eco, coveredMeals, mealsPerDay) {
 // Tot ce influențează autonomia: setările, cămara, prețurile și rețetele ascunse
 function autonomyKey(result) {
   const { storeIds, cuisines, exclusions, diets } = result.prefs;
-  return JSON.stringify([dataStamp, result.budget, result.people, result.mealsPerDay, result.batch, storeIds, cuisines,
+  return JSON.stringify([dataStamp, autoStamp, result.budget, result.people, result.mealsPerDay, result.batch, storeIds, cuisines,
     exclusions, diets, result.stock || {}, sharedPrices, myProposals, readTaste().hidden, brandMode, myVariants, priceCity()]);
 }
 
@@ -8582,6 +8612,12 @@ async function init() {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
 
+  // Prețurile robotului: dacă nu vin în 3 secunde sau lipsesc, mergem cu date.json
+  const autoRequest = Promise.race([
+    fetch("./preturi-zilnice.json", { cache: "no-cache" }).then((res) => (res.ok ? res.json() : null)),
+    new Promise((resolve) => setTimeout(resolve, 3000, null))
+  ]).catch(() => null);
+
   try {
     const res = await fetch("./date.json");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -8597,6 +8633,7 @@ async function init() {
     return;
   }
 
+  useAutoPrices(await autoRequest);
   ingById = Object.fromEntries(appData.ingredients.map((i) => [i.id, i]));
   storeById = Object.fromEntries(appData.stores.map((s) => [s.id, s]));
   cuisineById = Object.fromEntries(appData.cuisines.map((c) => [c.id, c]));
